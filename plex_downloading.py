@@ -119,6 +119,18 @@ def set_progress(item, pct):
         plex("/:/progress", time=goal, state="stopped", **who)
 
 
+def drop_leftovers(have):
+    """Plex keeps old entries when a library folder is empty, so remove ours directly once their files are gone."""
+    for item in have.values():
+        name = os.path.basename(item["Media"][0]["Part"][0]["file"])
+        if OURS.search(name) and not os.path.exists(os.path.join(CFG["DOWNLOADING_DIR"], name)):
+            try:
+                plex(f"/library/metadata/{item['ratingKey']}", "DELETE")
+            except urllib.error.HTTPError as e:
+                if e.code != 404:  # already gone
+                    raise
+
+
 def sync(records, state):
     folder = CFG["DOWNLOADING_DIR"]
     if not os.path.isdir(folder):
@@ -144,6 +156,8 @@ def sync(records, state):
             have = items(sec)
             if set(have) == set(want):
                 break
+            if not want:
+                drop_leftovers(have)
     done = state.setdefault("details", {})
     for key, w in want.items():
         item = have.get(key)
