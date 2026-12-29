@@ -1,4 +1,5 @@
 import os, tempfile, unittest
+from unittest import mock
 import plex_downloading as pd
 
 
@@ -32,6 +33,48 @@ class Tests(unittest.TestCase):
             pd.write_placeholder(a); pd.write_placeholder(b)
             self.assertLess(os.path.getsize(a), pd.MAX_PLACEHOLDER)
             self.assertNotEqual(open(a, "rb").read(), open(b, "rb").read())
+
+    def test_albums(self):
+        def album(i, left, download):
+            return {"id": i, "albumId": i, "artist": {"artistName": "AC/DC"}, "album": {"title": f"Album {i}", "releaseDate": "2020-01-02T00:00:00Z"},
+                    "size": 100, "sizeleft": left, "downloadId": download}
+        w = pd.wanted_music([album(1, 50, "a"), album(2, 90, "b")])
+        self.assertEqual((w["album-1"]["title"], w["album-1"]["artist_title"]), ("50% - Album 1", "30% - AC/DC"))
+        self.assertEqual(w["album-1"]["file"], os.path.join("AC DC", "Album 1", "Album 1 [album-1].flac"))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, w["album-1"]["file"])
+            pd.write_music_placeholder(path, w["album-1"])
+            data = open(path, "rb").read()
+            self.assertTrue(data.startswith(b"fLaC") and b"ALBUM=Album 1" in data and b"DATE=2020-01-02" in data)
+            self.assertLess(len(data), pd.MAX_PLACEHOLDER)
+
+    def run_deleted(self, setting, state, disk=(), **extra):
+        pd.CFG.clear(); pd.CFG["CANCEL_ON_DELETE"] = setting
+        rows = [row("movie", 50, trackedDownloadState="downloading", **extra)]
+        want, calls = pd.wanted({"radarr": rows}), []
+        with mock.patch.object(pd, "arr", lambda app, path, method="GET", body=None: calls.append((method, path.split("?")[0], body))):
+            pd.handle_deleted(want, dict.fromkeys(disk), state, lambda key: ("radarr", rows))
+        return want, calls
+
+    def test_delete_cancels_once(self):
+        state = {"placed": {"movie-7": 1}}
+        want, calls = self.run_deleted("1", state)
+        self.assertEqual(calls, [("PUT", "movie/editor", {"movieIds": [7], "monitored": False}), ("DELETE", "queue/1", None)])
+        self.assertEqual(want, {})
+        self.assertEqual(self.run_deleted("1", state), ({}, []))  # still listed a moment later
+
+    def test_does_not_cancel(self):
+        self.assertEqual(self.run_deleted("", {"placed": {"movie-7": 1}})[1], [])                      # turned off
+        self.assertEqual(self.run_deleted("1", {})[1], [])                                             # never shown in Plex
+        self.assertEqual(self.run_deleted("1", {"placed": {"movie-7": 1}}, disk=["movie-7"])[1], [])   # still there
+
+    def test_missing_drive_is_not_a_delete(self):
+        with tempfile.TemporaryDirectory() as d:
+            pd.check_marker(d, ("movie-",), {})
+            self.assertTrue(os.path.exists(os.path.join(d, pd.MARKER)))
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaises(FileNotFoundError):
+                pd.check_marker(empty, ("movie-",), {"placed": {"movie-7": 1}})
 
 
 if __name__ == "__main__":

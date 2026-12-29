@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Show active Radarr/Sonarr downloads in a Plex library, with live progress.
+"""Show active Radarr, Sonarr and Lidarr downloads in Plex, with live progress.
 
 Usage: plex_downloading.py [--config FILE] [--setup | --loop]
-  --setup  create the folder and the Plex library, then exit
+  --setup  create the folders and Plex libraries, then exit
   --loop   keep running, updating every INTERVAL seconds (default: update once and exit)
 """
 import argparse, datetime, json, os, re, sys, time
@@ -11,7 +11,15 @@ import urllib.error, urllib.parse, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 OURS = re.compile(r"\[((?:movie|tv)-\d+)\]\.mkv$")  # only files named like this are ever deleted
 MAX_PLACEHOLDER = 1_000_000                          # ...and only if they are smaller than this
-APPS = {"radarr": ("movie", "includeMovie=true"), "sonarr": ("series", "includeSeries=true&includeEpisode=true")}
+OURS_MUSIC = re.compile(r"\[(album-\d+)\]\.flac$")
+MARKER = ".plex-arr-downloading"                     # shows that the real folder is there, not an empty mount point
+# app: (item type, queue options, API version, import event)
+APPS = {"radarr": ("movie", "includeMovie=true", "v3", "downloadFolderImported"),
+        "sonarr": ("series", "includeSeries=true&includeEpisode=true", "v3", "downloadFolderImported"),
+        "lidarr": ("artist", "includeArtist=true&includeAlbum=true", "v1", "trackFileImported")}
+# app: (endpoint that stops monitoring, its list of ids, the id in a queue row)
+UNMONITOR = {"radarr": ("movie/editor", "movieIds", "movieId"), "sonarr": ("episode/monitor", "episodeIds", "episodeId"),
+             "lidarr": ("album/monitor", "albumIds", "albumId")}
 CFG = {}
 
 
@@ -23,17 +31,25 @@ def load_config(path):
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 values[k.strip()] = v.strip().strip("\"'")
-    values.update({k: v for k, v in os.environ.items() if k.startswith(("PLEX_", "RADARR_", "SONARR_")) or
-                   k in ("DOWNLOADING_DIR", "LIBRARY_NAME", "LIBRARY_LANGUAGE", "PATH_MAP", "STATE_FILE", "INTERVAL")})
-    missing = [k for k in ("PLEX_URL", "PLEX_TOKEN", "DOWNLOADING_DIR", "PLEX_DOWNLOADING_DIR") if not values.get(k)]
-    if missing:
-        sys.exit("Missing settings: " + ", ".join(missing))
+    values.update({k: v for k, v in os.environ.items() if k.startswith(("PLEX_", "RADARR_", "SONARR_", "LIDARR_", "MUSIC_")) or
+                   k in ("DOWNLOADING_DIR", "CANCEL_ON_DELETE", "LIBRARY_NAME", "LIBRARY_LANGUAGE", "PATH_MAP", "STATE_FILE", "INTERVAL")})
     values.setdefault("LIBRARY_NAME", "Downloading")
+    values.setdefault("MUSIC_LIBRARY_NAME", "Downloading Music")
     values.setdefault("LIBRARY_LANGUAGE", "en-US")
     values.setdefault("STATE_FILE", os.path.join(HERE, "state.json"))
     CFG.clear(); CFG.update(values)
     if not apps():
-        sys.exit("Set RADARR_URL and RADARR_API_KEY, SONARR_URL and SONARR_API_KEY, or both")
+        sys.exit("Set the URL and API key for at least one of Radarr, Sonarr and Lidarr")
+    needed = ["PLEX_URL", "PLEX_TOKEN"]
+    needed += ["DOWNLOADING_DIR", "PLEX_DOWNLOADING_DIR"] if video_apps() else []
+    needed += ["MUSIC_DOWNLOADING_DIR", "PLEX_MUSIC_DOWNLOADING_DIR"] if "lidarr" in apps() else []
+    missing = [k for k in needed if not CFG.get(k)]
+    if missing:
+        sys.exit("Missing settings: " + ", ".join(missing))
+
+
+def video_apps():
+    return [a for a in apps() if a != "lidarr"]
 
 
 def apps():
@@ -47,13 +63,65 @@ def plex(path, method="GET", /, **params):
     return json.loads(body).get("MediaContainer", {}) if body.strip().startswith(b"{") else {}
 
 
-def arr(app, path):
-    req = urllib.request.Request(f"{CFG[app.upper() + '_URL'].rstrip('/')}/api/v3/{path}", headers={"X-Api-Key": CFG[app.upper() + "_API_KEY"]})
-    return json.load(urllib.request.urlopen(req, timeout=20))
+def arr(app, path, method="GET", body=None):
+    req = urllib.request.Request(f"{CFG[app.upper() + '_URL'].rstrip('/')}/api/{APPS[app][2]}/{path}", method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-Api-Key": CFG[app.upper() + "_API_KEY"], "Content-Type": "application/json"})
+    reply = urllib.request.urlopen(req, timeout=30).read()
+    return json.loads(reply) if reply.strip() else None
 
 
-def queue():
-    return {a: arr(a, f"queue?pageSize=500&{APPS[a][1]}")["records"] for a in apps()}
+def queue(app):
+    return arr(app, f"queue?pageSize=500&{APPS[app][1]}")["records"]
+
+
+def cancel(app, rows):
+    """Stop monitoring first, so it isn't grabbed again, then remove the download and its partial files."""
+    path, field, row_id = UNMONITOR[app]
+    arr(app, path, "PUT", {field: sorted({r[row_id] for r in rows}), "monitored": False})
+    for r in rows:
+        try:
+            arr(app, f"queue/{r['id']}?removeFromClient=true&blocklist=false&skipRedownload=true", "DELETE")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:  # 404: already gone with the rest of its season pack
+                raise
+
+
+def check_marker(folder, prefixes, state):
+    """Stop if placeholders were here before but the marker is gone: that is a missing drive, not a user deleting things."""
+    marker = os.path.join(folder, MARKER)
+    if not os.path.exists(marker):
+        if any(k.startswith(prefixes) for k in state.setdefault("placed", {})):
+            raise FileNotFoundError(f"{marker} is missing. Is the drive mounted? If the folder is right, run --setup.")
+        open(marker, "w").close()
+
+
+def handle_deleted(want, disk, state, find):
+    """A placeholder that Plex was showing, but whose file is gone, was deleted by the user: cancel that download."""
+    placed, recent = state.setdefault("placed", {}), state.setdefault("cancelled", {})
+    now, changed = time.time(), False
+    for key in [k for k, t in recent.items() if now - t > 180]:
+        del recent[key]
+    for key in list(want):
+        if key in recent:  # the app can keep listing a cancelled download for a little longer
+            del want[key]
+        elif key in placed and key not in disk and CFG.get("CANCEL_ON_DELETE", "").lower() in ("1", "true", "yes", "on"):
+            app, rows = find(key)
+            if any(r.get("trackedDownloadState") in ("importing", "imported") for r in rows):
+                continue  # already finished
+            cancel(app, rows)
+            recent[key] = now
+            del placed[key], want[key]
+            changed = True
+            print("cancelled, because it was deleted in Plex:", key)
+    return changed
+
+
+def remember(prefixes, want, have, state):
+    placed = state["placed"]
+    for key in [k for k in placed if k.startswith(prefixes) and k not in want]:
+        del placed[key]
+    placed.update({k: 1 for k in want if k in have})
 
 
 def wanted(records):
@@ -85,9 +153,10 @@ def wanted(records):
     return out
 
 
-def section():
+def section(music=False):
+    pre = "MUSIC_" if music else ""
     for d in plex("/library/sections").get("Directory", []):
-        if d["title"] == CFG["LIBRARY_NAME"] and [l["path"] for l in d["Location"]] == [CFG["PLEX_DOWNLOADING_DIR"].rstrip("/")]:
+        if d["title"] == CFG[pre + "LIBRARY_NAME"] and [l["path"] for l in d["Location"]] == [CFG[f"PLEX_{pre}DOWNLOADING_DIR"].rstrip("/")]:
             return d["key"]
 
 
@@ -138,9 +207,14 @@ def sync(records, state):
     sec = section()
     if not sec:
         sys.exit("Plex library not found. Run with --setup first.")
+    check_marker(folder, ("movie-", "tv-"), state)
     want = wanted(records)
     disk = {m[1]: f for f in os.listdir(folder) if (m := OURS.search(f))}
-    changed = False
+
+    def find(key):
+        app = "radarr" if key.startswith("movie-") else "sonarr"
+        return app, [r for r in records[app] if r.get(APPS[app][0] + "Id") == int(key.split("-")[1])]
+    changed = handle_deleted(want, disk, state, find)
     for key, name in disk.items():
         path = os.path.join(folder, name)
         if key not in want and os.path.getsize(path) < MAX_PLACEHOLDER:
@@ -158,6 +232,7 @@ def sync(records, state):
                 break
             if not want:
                 drop_leftovers(have)
+    remember(("movie-", "tv-"), want, have, state)
     done = state.setdefault("details", {})
     for key, w in want.items():
         item = have.get(key)
@@ -186,6 +261,121 @@ def sync(records, state):
         del done[key]
 
 
+def wanted_music(rows):
+    """Turn Lidarr queue rows into one entry per album. The artist shows the average of their albums."""
+    groups, by_artist, out = {}, {}, {}
+    for r in rows:
+        if r.get("album") and r.get("artist"):
+            groups.setdefault(r["albumId"], {})[r.get("downloadId") or r["id"]] = r
+
+    def clean(name):
+        return re.sub(r'[\\/:*?"<>|\[\]\s]+', " ", name).strip(" .") or "Unknown"
+    for album_id, group in groups.items():
+        downloads = list(group.values())
+        album, artist = downloads[0]["album"], downloads[0]["artist"]["artistName"]
+        size = sum(r["size"] for r in downloads)
+        left = sum(r["sizeleft"] for r in downloads)
+        pct = int(100 * (size - left) / size) if size else 0
+        by_artist.setdefault(artist, []).append(pct)
+        cover = next((i.get("remoteUrl") for i in album.get("images", []) if i["coverType"] == "cover"), None)
+        out[f"album-{album_id}"] = dict(title=f"{pct}% - {album['title']}", album=album["title"], artist=artist, cover=cover,
+                                        date=(album.get("releaseDate") or "")[:10],
+                                        file=os.path.join(clean(artist), clean(album["title"]), f"{clean(album['title'])} [album-{album_id}].flac"))
+    for w in out.values():
+        w["artist_title"] = f"{sum(by_artist[w['artist']]) // len(by_artist[w['artist']])}% - {w['artist']}"
+    return out
+
+
+def write_music_placeholder(path, w):
+    """Copy the silent clip, replacing its tags with this album's."""
+    with open(os.path.join(HERE, "placeholder.flac"), "rb") as f:
+        data = f.read()
+    pos, info, last = 4, b"", False
+    while not last:
+        last, kind, size = data[pos] & 128, data[pos] & 127, int.from_bytes(data[pos + 1:pos + 4], "big")
+        if kind == 0:
+            info = data[pos + 4:pos + 4 + size]
+        pos += 4 + size
+
+    def field(value):
+        return len(value).to_bytes(4, "little") + value
+    tags = dict(ARTIST=w["artist"], ALBUMARTIST=w["artist"], ALBUM=w["album"], TITLE="Still downloading", TRACKNUMBER="1", DATE=w["date"])
+    tags = [f"{k}={v}".encode() for k, v in tags.items() if v]
+    comment = field(b"plex-arr-downloading") + len(tags).to_bytes(4, "little") + b"".join(map(field, tags))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"fLaC\0" + len(info).to_bytes(3, "big") + info + b"\x84" + len(comment).to_bytes(3, "big") + comment + data[pos:])
+
+
+def music_items(sec):
+    """Return our tracks in Plex, and those whose file is gone."""
+    have, gone, root = {}, [], CFG["PLEX_MUSIC_DOWNLOADING_DIR"].rstrip("/")
+    for m in plex(f"/library/sections/{sec}/all", type=10).get("Metadata", []):
+        name = m["Media"][0]["Part"][0]["file"]
+        k = OURS_MUSIC.search(name)
+        if k and name.startswith(root + "/"):
+            if os.path.exists(os.path.join(CFG["MUSIC_DOWNLOADING_DIR"], name[len(root) + 1:])):
+                have[k[1]] = m
+            else:
+                gone.append(m)
+    return have, gone
+
+
+def sync_music(rows, state):
+    folder = CFG["MUSIC_DOWNLOADING_DIR"].rstrip("/")
+    sec = section(music=True)
+    if not sec or not os.path.isdir(folder):
+        raise FileNotFoundError("the music folder or Plex library was not found. Is the drive mounted? For a new install, run --setup.")
+    check_marker(folder, ("album-",), state)
+    want = wanted_music(rows)
+    disk = {m[1]: os.path.join(d, f) for d, _, files in os.walk(folder) for f in files if (m := OURS_MUSIC.search(f))}
+    changed = handle_deleted(want, disk, state, lambda key: ("lidarr", [r for r in rows if r.get("albumId") == int(key.split("-")[1])]))
+    for key, path in disk.items():
+        if key not in want and os.path.getsize(path) < MAX_PLACEHOLDER:
+            os.remove(path); changed = True; print("removed", os.path.basename(path))
+            for parent in (os.path.dirname(path), os.path.dirname(os.path.dirname(path))):
+                if parent.startswith(folder + "/") and not os.listdir(parent):
+                    os.rmdir(parent)
+    for key, w in want.items():
+        if key not in disk:
+            write_music_placeholder(os.path.join(folder, w["file"]), w); changed = True; print("added", w["file"])
+    have, gone = music_items(sec)
+    if changed or gone or set(have) != set(want):
+        plex(f"/library/sections/{sec}/refresh")
+        for _ in range(14):
+            time.sleep(1.5)
+            have, gone = music_items(sec)
+            for m in gone:  # Plex can keep entries whose file is gone
+                try:
+                    plex(f"/library/metadata/{m['ratingKey']}", "DELETE")
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
+            if set(have) == set(want):
+                break
+    remember(("album-",), want, have, state)
+    done = state.setdefault("music", {})
+    shown = {m["ratingKey"]: m for t in (8, 9) for m in plex(f"/library/sections/{sec}/all", type=t).get("Metadata", [])} if want else {}
+    for key, w in want.items():
+        if key not in have:
+            print("Plex has not picked this up yet:", w["file"]); continue
+        album, artist = have[key]["parentRatingKey"], have[key]["grandparentRatingKey"]
+        owner = {"artist.id.value": artist}  # Plex rejects album edits without this
+        if shown.get(album, {}).get("title") != w["title"]:
+            plex(f"/library/sections/{sec}/all", "PUT", type=9, id=album, **{"title.value": w["title"], "title.locked": 1}, **owner)
+        if shown.get(artist, {}).get("title") != w["artist_title"]:
+            plex(f"/library/sections/{sec}/all", "PUT", type=8, id=artist, **{"title.value": w["artist_title"], "title.locked": 1})
+        if done.get(key) != album:
+            if w["cover"]:
+                plex(f"/library/metadata/{album}/posters", "POST", url=w["cover"])
+                plex(f"/library/sections/{sec}/all", "PUT", type=9, id=album, **{"thumb.locked": 1}, **owner)
+                if not shown.get(artist, {}).get("thumb"):
+                    plex(f"/library/metadata/{artist}/posters", "POST", url=w["cover"])
+            done[key] = album
+    for key in [k for k in done if k not in want]:
+        del done[key]
+
+
 def to_plex_path(path):
     for pair in filter(None, CFG.get("PATH_MAP", "").split(";")):
         a, b = (p.strip().rstrip("/") for p in pair.split("=", 1))
@@ -194,34 +384,39 @@ def to_plex_path(path):
     return path
 
 
-def scan_imports(state):
+def scan_imports(app, state):
     """Ask Plex to scan only the folders of newly imported downloads."""
     now = datetime.datetime.now(datetime.timezone.utc)
-    since = state.get("since") or now.isoformat()
+    kind, event = APPS[app][0], APPS[app][3]
+    since = state.get("since_" + app) or state.get("since") or now.isoformat()
     folders = [(l["path"], d["key"]) for d in plex("/library/sections").get("Directory", []) for l in d["Location"]]
-    for app in apps():
-        kind = APPS[app][0]
-        events = arr(app, "history/since?eventType=downloadFolderImported&date=" + urllib.parse.quote(since))
-        for item_id in {e[kind + "Id"] for e in events}:
-            try:
-                path = to_plex_path(arr(app, f"{kind}/{item_id}")["path"])
-            except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    continue  # deleted from Radarr/Sonarr since
-                raise
-            for root, key in folders:
-                if path.startswith(root.rstrip("/") + "/"):
-                    plex(f"/library/sections/{key}/refresh", path=path); print("scanned", path)
-    state["since"] = (now - datetime.timedelta(seconds=5)).isoformat()
+    events = arr(app, f"history/since?eventType={event}&date=" + urllib.parse.quote(since))
+    for item_id in {e[kind + "Id"] for e in events}:
+        try:
+            path = to_plex_path(arr(app, f"{kind}/{item_id}")["path"])
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                continue  # deleted from the app since
+            raise
+        for root, key in folders:
+            if path.startswith(root.rstrip("/") + "/"):
+                plex(f"/library/sections/{key}/refresh", path=path); print("scanned", path)
+    state["since_" + app] = (now - datetime.timedelta(seconds=5)).isoformat()
 
 
 def setup():
-    os.makedirs(CFG["DOWNLOADING_DIR"], exist_ok=True)
-    if section():
-        print("Plex library already exists"); return
-    plex("/library/sections", "POST", name=CFG["LIBRARY_NAME"], type="movie", agent="tv.plex.agents.movie", scanner="Plex Movie",
-         language=CFG["LIBRARY_LANGUAGE"], location=CFG["PLEX_DOWNLOADING_DIR"].rstrip("/"))
-    print("Plex library created" if section() else "Plex did not create the library")
+    for music in [False] * bool(video_apps()) + [True] * ("lidarr" in apps()):
+        pre = "MUSIC_" if music else ""
+        name, folder = CFG[pre + "LIBRARY_NAME"], CFG[pre + "DOWNLOADING_DIR"]
+        os.makedirs(folder, exist_ok=True)
+        open(os.path.join(folder, MARKER), "w").close()
+        if section(music):
+            print(name, "library already exists"); continue
+        # A movie library, because "Other Videos" libraries crop posters to widescreen
+        kind, agent, scanner = ("artist", "tv.plex.agents.music", "Plex Music") if music else ("movie", "tv.plex.agents.movie", "Plex Movie")
+        plex("/library/sections", "POST", name=name, type=kind, agent=agent, scanner=scanner,
+             language=CFG["LIBRARY_LANGUAGE"], location=CFG[f"PLEX_{pre}DOWNLOADING_DIR"].rstrip("/"))
+        print(name, "library created" if section(music) else "library was not created by Plex")
 
 
 def update():
@@ -231,8 +426,16 @@ def update():
     except FileNotFoundError:
         state = {}
     try:
-        sync(queue(), state)
-        scan_imports(state)
+        if video_apps():
+            sync({a: queue(a) for a in video_apps()}, state)
+            for app in video_apps():
+                scan_imports(app, state)
+        if "lidarr" in apps():
+            try:
+                sync_music(queue("lidarr"), state)
+                scan_imports("lidarr", state)
+            except OSError as e:  # a music problem must not hold up films and TV
+                print("Music skipped:", e, flush=True)
     finally:
         with open(CFG["STATE_FILE"] + ".tmp", "w", encoding="utf-8") as f:
             json.dump(state, f)
