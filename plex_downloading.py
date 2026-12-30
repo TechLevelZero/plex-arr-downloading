@@ -22,6 +22,9 @@ UNMONITOR = {"radarr": ("movie/editor", "movieIds", "movieId"), "sonarr": ("epis
              "lidarr": ("album/monitor", "albumIds", "albumId")}
 CFG = {}
 TORRENTS = {}  # what qBittorrent says about each download, by hash
+ONLINE = [False]  # whether qBittorrent has a working connection
+NOTHING = 1_000_000  # a download that received less than this many bytes counts as dead...
+MAX_SWAPS = 5        # ...and is swapped at most this often per film, episode or album in 24 hours
 
 
 def load_config(path):
@@ -33,7 +36,7 @@ def load_config(path):
                 k, v = line.split("=", 1)
                 values[k.strip()] = v.strip().strip("\"'")
     values.update({k: v for k, v in os.environ.items() if k.startswith(("PLEX_", "RADARR_", "SONARR_", "LIDARR_", "MUSIC_", "QBITTORRENT_")) or
-                   k in ("DOWNLOADING_DIR", "CANCEL_ON_DELETE", "LIBRARY_NAME", "LIBRARY_LANGUAGE", "PATH_MAP", "STATE_FILE", "INTERVAL")})
+                   k in ("DOWNLOADING_DIR", "CANCEL_ON_DELETE", "SWAP_DEAD_AFTER", "LIBRARY_NAME", "LIBRARY_LANGUAGE", "PATH_MAP", "STATE_FILE", "INTERVAL")})
     values.setdefault("LIBRARY_NAME", "Downloading")
     values.setdefault("MUSIC_LIBRARY_NAME", "Downloading Music")
     values.setdefault("LIBRARY_LANGUAGE", "en-US")
@@ -44,9 +47,18 @@ def load_config(path):
     needed = ["PLEX_URL", "PLEX_TOKEN"]
     needed += ["DOWNLOADING_DIR", "PLEX_DOWNLOADING_DIR"] if video_apps() else []
     needed += ["MUSIC_DOWNLOADING_DIR", "PLEX_MUSIC_DOWNLOADING_DIR"] if "lidarr" in apps() else []
+    needed += ["QBITTORRENT_URL"] if swap_after() else []
     missing = [k for k in needed if not CFG.get(k)]
     if missing:
         sys.exit("Missing settings: " + ", ".join(missing))
+
+
+def swap_after():
+    """Seconds a download may receive nothing before it is swapped, or 0 if that is turned off."""
+    try:
+        return max(0, int(CFG.get("SWAP_DEAD_AFTER") or 0)) * 60
+    except ValueError:
+        sys.exit("SWAP_DEAD_AFTER must be a number of minutes")
 
 
 def video_apps():
@@ -79,6 +91,7 @@ def queue(app):
 def read_torrents():
     """Optional: ask qBittorrent for the real state of each download. Without it, label() uses what the apps report."""
     TORRENTS.clear()
+    ONLINE[0] = False
     base = CFG.get("QBITTORRENT_URL", "").rstrip("/")
     if not base:
         return
@@ -87,6 +100,7 @@ def read_torrents():
         login = urllib.parse.urlencode({"username": CFG.get("QBITTORRENT_USERNAME", ""), "password": CFG.get("QBITTORRENT_PASSWORD", "")})
         web.open(urllib.request.Request(base + "/api/v2/auth/login", data=login.encode(), headers={"Referer": base}), timeout=10).read()
         TORRENTS.update({t["hash"].lower(): t for t in json.load(web.open(base + "/api/v2/torrents/info", timeout=10))})
+        ONLINE[0] = json.load(web.open(base + "/api/v2/transfer/info", timeout=10)).get("connection_status") != "disconnected"
     except (OSError, ValueError) as e:
         print("qBittorrent state not available:", e, flush=True)
 
@@ -136,6 +150,57 @@ def label_from_app(rows, pct, some):
     if "paused" in status:
         return some + "Paused"
     return f"{pct}%"
+
+
+def find_dead(state, now):
+    """Add up how long each download has been trying without receiving anything, and return the dead ones."""
+    waiting, dead = state.setdefault("waiting", {}), []
+    gap = min(max(now - state.get("last_dead_check", now), 0), 600)  # time the script wasn't running doesn't count
+    state["last_dead_check"] = now
+    for h in [h for h in waiting if h not in TORRENTS]:
+        del waiting[h]
+    for h, t in TORRENTS.items():
+        if t["progress"] > 0 or t["downloaded"] >= NOTHING:
+            waiting.pop(h, None)
+        elif h not in waiting:
+            waiting[h] = 0
+        else:  # queued or stopped downloads, and time offline, don't count
+            if ONLINE[0] and t["state"] in ("metaDL", "forcedMetaDL", "stalledDL", "downloading", "forcedDL"):
+                waiting[h] += gap
+            if waiting[h] >= swap_after():
+                dead.append(h)
+    return dead
+
+
+def swap_dead(state, now):
+    """Remove and blocklist downloads that received nothing, so the app searches for another copy."""
+    if not swap_after() or not TORRENTS:
+        return
+    dead = find_dead(state, now)
+    swaps = {k: [t for t in times if now - t < 86400] for k, times in state.get("swaps", {}).items()}
+    state["swaps"] = swaps = {k: times for k, times in swaps.items() if times}
+    for app in apps() if dead else ():
+        try:
+            rows = queue(app)
+            for h in dead:
+                mine = [r for r in rows if (r.get("downloadId") or "").lower() == h]
+                if not mine:
+                    continue  # another app's, or added by hand
+                key, name = f"{app}-{mine[0].get(UNMONITOR[app][2])}", TORRENTS[h]["name"]
+                if len(swaps.get(key, [])) >= MAX_SWAPS:
+                    continue
+                if not arr(app, "config/downloadclient").get("autoRedownloadFailed"):
+                    print(f"not swapped, because {app} is not set to search again after a failed download:", name); continue
+                try:
+                    arr(app, f"queue/{mine[0]['id']}?removeFromClient=true&blocklist=true&skipRedownload=false", "DELETE")
+                except urllib.error.HTTPError as e:
+                    if e.code != 404:
+                        raise
+                swaps.setdefault(key, []).append(now)
+                state["waiting"].pop(h, None)
+                print("swapped, because nothing was received:", name)
+        except OSError as e:
+            print("Could not swap in", app, "- will retry:", e, flush=True)
 
 
 def cancel(app, rows):
@@ -503,6 +568,7 @@ def update():
                 scan_imports("lidarr", state)
             except OSError as e:  # a music problem must not hold up films and TV
                 print("Music skipped:", e, flush=True)
+        swap_dead(state, time.time())
     finally:
         with open(CFG["STATE_FILE"] + ".tmp", "w", encoding="utf-8") as f:
             json.dump(state, f)

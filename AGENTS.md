@@ -16,6 +16,8 @@ Guidance for AI coding agents working on this repo or installing it for someone.
 
 Titles: `label()` picks the text before the name. `read_torrents()` gets exact states from qBittorrent if it is set up; otherwise `label_from_app()` uses the queue's own status. If qBittorrent can't be reached, fall back rather than stop.
 
+Swapping: `find_dead()` adds up trying time per torrent, and `swap_dead()` removes and blocklists the dead ones. Keep it off by default, and keep the check that the app will search again.
+
 Cancelling: `remember()` records what Plex has shown. If one of those files is missing later while still queued, `handle_deleted()` treats it as deleted by the user and calls `cancel()`.
 
 ## Rules

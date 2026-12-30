@@ -6,7 +6,7 @@ Each active download appears in a **Downloading** library with its poster, artwo
 
 Albums from Lidarr get their own **Downloading Music** library, with the percentage on both the album and the artist.
 
-Optionally, deleting a download in Plex [cancels it](#cancel-from-plex).
+Optionally, deleting a download in Plex [cancels it](#cancel-from-plex), and dead downloads are [swapped for another copy](#swap-dead-downloads).
 
 ## You need
 
@@ -34,6 +34,7 @@ Fill in `config.env`:
 | `PLEX_DOWNLOADING_DIR` | The same folder, as Plex sees it |
 | `MUSIC_DOWNLOADING_DIR`, `PLEX_MUSIC_DOWNLOADING_DIR` | Only for Lidarr: a second folder for albums, as each side sees it |
 | `CANCEL_ON_DELETE` | `1` to cancel downloads by deleting them in Plex. Off by default |
+| `SWAP_DEAD_AFTER` | Minutes before a dead download is swapped, e.g. `30`. Off by default |
 | `PATH_MAP` | Only if the apps and Plex see your media at different paths, e.g. `/data=/media` |
 
 Use new, empty folders that aren't inside another Plex library. Then:
@@ -78,6 +79,16 @@ With `CANCEL_ON_DELETE=1`, choosing **Delete** on an item in a Downloading libra
 Plex must be allowed to delete media (Settings > Library) and have write access to the folder. **If you give Plex write access to your whole media share, Delete also removes real files in your other libraries.** To avoid that, give it write access to the Downloading folders only.
 
 To undo a cancel, turn monitoring back on in the app and search again.
+
+## Swap dead downloads
+
+With `SWAP_DEAD_AFTER=30` and `QBITTORRENT_*` set, a torrent that has received nothing after 30 minutes of trying is removed and blocklisted, and Radarr, Sonarr or Lidarr searches for another copy.
+
+- **Needed in each app:** turn on automatic redownloading under Settings > Download Clients > Failed Download Handling. Without it, nothing is swapped.
+- **Left alone:** anything that has received 1 MB or more, even if it stalls later, and torrents you added to qBittorrent yourself.
+- **Doesn't count as trying:** waiting in qBittorrent's queue, being stopped, or qBittorrent being offline.
+- **Limit:** 5 swaps a day per film, episode or album.
+- If there is no other copy, the download simply disappears. The app still picks one up if it is posted later.
 
 ## How it works
 

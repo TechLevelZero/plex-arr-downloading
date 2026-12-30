@@ -92,6 +92,33 @@ class Tests(unittest.TestCase):
                                     ("Importing", 100, {"status": "completed"}), ("7%", 7, {})):
             self.assertEqual(pd.label([row_], pct), expected)
 
+    def run_dead(self, minutes, online=True, setting="30", redownload=True, torrent_state="metaDL", **torrent):
+        """Check one torrent every 5 minutes. Returns the delete requests and the minute each was sent."""
+        pd.CFG.clear(); pd.CFG.update({"SWAP_DEAD_AFTER": setting, "RADARR_URL": "http://x", "RADARR_API_KEY": "x"})
+        self.addCleanup(pd.TORRENTS.clear)
+        pd.TORRENTS.clear(); pd.TORRENTS["aa"] = {"name": "x", "state": torrent_state, "progress": 0, "downloaded": 0, **torrent}
+        pd.ONLINE[0], state, sent = online, {}, []
+
+        def arr(app, path, method="GET", body=None):
+            if method == "DELETE":
+                sent.append((minute, path))
+            return {"autoRedownloadFailed": redownload} if path == "config/downloadclient" else {"records": [{"id": 5, "movieId": 7, "downloadId": "AA"}]}
+        with mock.patch.object(pd, "arr", arr), mock.patch("builtins.print"):
+            for minute in range(0, minutes + 1, 5):
+                pd.swap_dead(state, 1000 + minute * 60)
+        return sent
+
+    def test_dead_download_is_swapped(self):
+        self.assertEqual(self.run_dead(30), [(30, "queue/5?removeFromClient=true&blocklist=true&skipRedownload=false")])
+        self.assertEqual(self.run_dead(25), [])
+        self.assertEqual(len(self.run_dead(30, torrent_state="stalledDL")), 1)
+        self.assertEqual(len(self.run_dead(600)), pd.MAX_SWAPS)
+
+    def test_not_swapped(self):
+        for case in ({"online": False}, {"setting": ""}, {"setting": "0"}, {"redownload": False}, {"downloaded": 5_000_000},
+                     {"progress": .4}, {"torrent_state": "queuedDL"}, {"torrent_state": "stoppedDL"}):
+            self.assertEqual(self.run_dead(120, **case), [], case)
+
     def test_missing_drive_is_not_a_delete(self):
         with tempfile.TemporaryDirectory() as d:
             pd.check_marker(d, ("movie-",), {})
