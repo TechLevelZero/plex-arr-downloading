@@ -29,6 +29,7 @@ Fill in `config.env`:
 |---|---|
 | `PLEX_URL`, `PLEX_TOKEN` | Your server and [its token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) (the server owner's) |
 | `RADARR_*`, `SONARR_*`, `LIDARR_*` | URL and API key (Settings > General). Set at least one app |
+| `QBITTORRENT_*` | Optional: URL, username and password, for [more exact labels](#labels) |
 | `DOWNLOADING_DIR` | The folder for placeholders, as this script sees it |
 | `PLEX_DOWNLOADING_DIR` | The same folder, as Plex sees it |
 | `MUSIC_DOWNLOADING_DIR`, `PLEX_MUSIC_DOWNLOADING_DIR` | Only for Lidarr: a second folder for albums, as each side sees it |
@@ -51,6 +52,24 @@ sudo systemctl enable --now plex-downloading
 ```
 
 **Updating from an earlier version:** run `git pull`, add any new settings to `config.env`, run `--setup` again, then `sudo systemctl restart plex-downloading`.
+
+## Labels
+
+Titles start with the percentage, or with what is holding the download up:
+
+| Label | Meaning |
+|---|---|
+| `45%` | Downloading |
+| `Queued` | Waiting its turn |
+| `Starting` | Getting ready, nothing received yet |
+| `FNC` | Found no connections: no one to download from yet (needs `QBITTORRENT_*`) |
+| `Stalled` | No data is coming through right now |
+| `Paused` | Stopped in the download client |
+| `Checking`, `Error` | As reported by qBittorrent (needs `QBITTORRENT_*`) |
+| `Importing` | Finished, being moved into your library |
+| `Import problem` | Finished, but the app couldn't import it. Check its queue |
+
+A download that is partly done shows both, such as `45% Stalled`. Without `QBITTORRENT_*`, labels come from what Radarr, Sonarr and Lidarr report, so they work with other download clients too.
 
 ## Cancel from Plex
 

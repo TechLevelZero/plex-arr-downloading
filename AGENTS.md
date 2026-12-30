@@ -14,6 +14,8 @@ Guidance for AI coding agents working on this repo or installing it for someone.
 
 `queue()` reads an app, `wanted()` groups rows into one entry per movie or show, `sync()` makes the folder and the Plex library match, and `scan_imports()` has Plex scan newly imported folders. `wanted_music()` and `sync_music()` do the same for Lidarr albums, and a failure there must not stop films and TV.
 
+Titles: `label()` picks the text before the name. `read_torrents()` gets exact states from qBittorrent if it is set up; otherwise `label_from_app()` uses the queue's own status. If qBittorrent can't be reached, fall back rather than stop.
+
 Cancelling: `remember()` records what Plex has shown. If one of those files is missing later while still queued, `handle_deleted()` treats it as deleted by the user and calls `cancel()`.
 
 ## Rules

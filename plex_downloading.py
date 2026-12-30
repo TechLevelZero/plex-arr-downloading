@@ -5,7 +5,7 @@ Usage: plex_downloading.py [--config FILE] [--setup | --loop]
   --setup  create the folders and Plex libraries, then exit
   --loop   keep running, updating every INTERVAL seconds (default: update once and exit)
 """
-import argparse, datetime, json, os, re, sys, time
+import argparse, datetime, http.cookiejar, json, os, re, sys, time
 import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +21,7 @@ APPS = {"radarr": ("movie", "includeMovie=true", "v3", "downloadFolderImported")
 UNMONITOR = {"radarr": ("movie/editor", "movieIds", "movieId"), "sonarr": ("episode/monitor", "episodeIds", "episodeId"),
              "lidarr": ("album/monitor", "albumIds", "albumId")}
 CFG = {}
+TORRENTS = {}  # what qBittorrent says about each download, by hash
 
 
 def load_config(path):
@@ -31,7 +32,7 @@ def load_config(path):
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 values[k.strip()] = v.strip().strip("\"'")
-    values.update({k: v for k, v in os.environ.items() if k.startswith(("PLEX_", "RADARR_", "SONARR_", "LIDARR_", "MUSIC_")) or
+    values.update({k: v for k, v in os.environ.items() if k.startswith(("PLEX_", "RADARR_", "SONARR_", "LIDARR_", "MUSIC_", "QBITTORRENT_")) or
                    k in ("DOWNLOADING_DIR", "CANCEL_ON_DELETE", "LIBRARY_NAME", "LIBRARY_LANGUAGE", "PATH_MAP", "STATE_FILE", "INTERVAL")})
     values.setdefault("LIBRARY_NAME", "Downloading")
     values.setdefault("MUSIC_LIBRARY_NAME", "Downloading Music")
@@ -73,6 +74,68 @@ def arr(app, path, method="GET", body=None):
 
 def queue(app):
     return arr(app, f"queue?pageSize=500&{APPS[app][1]}")["records"]
+
+
+def read_torrents():
+    """Optional: ask qBittorrent for the real state of each download. Without it, label() uses what the apps report."""
+    TORRENTS.clear()
+    base = CFG.get("QBITTORRENT_URL", "").rstrip("/")
+    if not base:
+        return
+    try:
+        web = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        login = urllib.parse.urlencode({"username": CFG.get("QBITTORRENT_USERNAME", ""), "password": CFG.get("QBITTORRENT_PASSWORD", "")})
+        web.open(urllib.request.Request(base + "/api/v2/auth/login", data=login.encode(), headers={"Referer": base}), timeout=10).read()
+        TORRENTS.update({t["hash"].lower(): t for t in json.load(web.open(base + "/api/v2/torrents/info", timeout=10))})
+    except (OSError, ValueError) as e:
+        print("qBittorrent state not available:", e, flush=True)
+
+
+def label(rows, pct):
+    """The start of a title: the percentage, or what is holding the download up."""
+    some = f"{pct}% " if pct else ""
+    if any(r.get("trackedDownloadState") in ("importFailed", "importBlocked") for r in rows):
+        return "Import problem"
+    torrents = [TORRENTS[h] for h in {(r.get("downloadId") or "").lower() for r in rows} if h in TORRENTS]
+    if not torrents:
+        return label_from_app(rows, pct, some)
+    if all(t["progress"] == 1 for t in torrents):
+        return "Importing"
+    torrents = [t for t in torrents if t["progress"] < 1]
+    states = {t["state"] for t in torrents}
+    if states & {"downloading", "forcedDL"}:
+        return f"{pct}%"
+    if any(s.startswith("checking") or s == "moving" for s in states):
+        return some + "Checking"
+    if states & {"metaDL", "forcedMetaDL", "stalledDL"}:
+        if not any(t["num_seeds"] + t["num_leechs"] for t in torrents):
+            return some + "FNC"  # found no connections
+        return some + "Stalled" if pct else "Starting"
+    if "queuedDL" in states:
+        return some + "Queued"
+    if states & {"stoppedDL", "pausedDL"}:
+        return some + "Paused"
+    if states & {"error", "missingFiles"}:
+        return some + "Error"
+    return f"{pct}%"
+
+
+def label_from_app(rows, pct, some):
+    status = {r.get("status") for r in rows}
+    message = " ".join(r.get("errorMessage") or "" for r in rows).lower()
+    if "downloading" in status or not status - {None}:
+        return f"{pct}%"
+    if status == {"completed"}:
+        return "Importing"
+    if "stalled" in message:
+        return some + "Stalled"
+    if "metadata" in message:
+        return "Starting"
+    if "queued" in status:
+        return some + "Queued"
+    if "paused" in status:
+        return some + "Paused"
+    return f"{pct}%"
 
 
 def cancel(app, rows):
@@ -146,7 +209,7 @@ def wanted(records):
             images = {i["coverType"]: i.get("remoteUrl") for i in media.get("images", [])}
             key = f"{'movie' if kind == 'movie' else 'tv'}-{item_id}"
             safe = re.sub(r'[\\/:*?"<>|\[\]\s]+', " ", media["title"]).strip(" .")
-            out[key] = dict(pct=pct, title=f"{pct}% - {name}", file=f"{safe} ({media.get('year')}) [{key}].mkv",
+            out[key] = dict(pct=pct, title=f"{label(downloads, pct)} - {name}", file=f"{safe} ({media.get('year')}) [{key}].mkv",
                             date=(media.get("inCinemas") or media.get("firstAired") or f"{media.get('year') or 2000}-01-01")[:10],
                             summary=media.get("overview") or "", rating=media.get("certification") or "",
                             genres=media.get("genres") or [], poster=images.get("poster"), art=images.get("fanart"))
@@ -276,13 +339,16 @@ def wanted_music(rows):
         size = sum(r["size"] for r in downloads)
         left = sum(r["sizeleft"] for r in downloads)
         pct = int(100 * (size - left) / size) if size else 0
-        by_artist.setdefault(artist, []).append(pct)
+        text = label(downloads, pct)
+        by_artist.setdefault(artist, []).append((pct, text))
         cover = next((i.get("remoteUrl") for i in album.get("images", []) if i["coverType"] == "cover"), None)
-        out[f"album-{album_id}"] = dict(title=f"{pct}% - {album['title']}", album=album["title"], artist=artist, cover=cover,
+        out[f"album-{album_id}"] = dict(title=f"{text} - {album['title']}", album=album["title"], artist=artist, cover=cover,
                                         date=(album.get("releaseDate") or "")[:10],
                                         file=os.path.join(clean(artist), clean(album["title"]), f"{clean(album['title'])} [album-{album_id}].flac"))
     for w in out.values():
-        w["artist_title"] = f"{sum(by_artist[w['artist']]) // len(by_artist[w['artist']])}% - {w['artist']}"
+        albums = by_artist[w["artist"]]
+        same = len({text for _, text in albums}) == 1
+        w["artist_title"] = f"{albums[0][1] if same else str(sum(pct for pct, _ in albums) // len(albums)) + '%'} - {w['artist']}"
     return out
 
 
@@ -425,6 +491,7 @@ def update():
             state = json.load(f)
     except FileNotFoundError:
         state = {}
+    read_torrents()
     try:
         if video_apps():
             sync({a: queue(a) for a in video_apps()}, state)

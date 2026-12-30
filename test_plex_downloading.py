@@ -68,6 +68,30 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.run_deleted("1", {})[1], [])                                             # never shown in Plex
         self.assertEqual(self.run_deleted("1", {"placed": {"movie-7": 1}}, disk=["movie-7"])[1], [])   # still there
 
+    def test_labels_from_qbittorrent(self):
+        def check(expected, pct, *torrents, **extra):
+            pd.TORRENTS.clear()
+            pd.TORRENTS.update({str(n): dict(zip(("state", "progress", "num_seeds", "num_leechs"), t)) for n, t in enumerate(torrents)})
+            self.assertEqual(pd.label([{"downloadId": str(n), **extra} for n in range(len(torrents))], pct), expected)
+        self.addCleanup(pd.TORRENTS.clear)
+        check("Queued", 0, ("queuedDL", 0, 0, 0))
+        check("FNC", 0, ("metaDL", 0, 0, 0))
+        check("Starting", 0, ("stalledDL", 0, 1, 0))
+        check("45% Stalled", 45, ("stalledDL", .45, 2, 0))
+        check("45% FNC", 45, ("stalledDL", .45, 0, 0))
+        check("12%", 12, ("downloading", .12, 3, 0))
+        check("Importing", 100, ("stoppedUP", 1, 0, 0))
+        check("Import problem", 100, ("stoppedUP", 1, 0, 0), trackedDownloadState="importFailed")
+        check("50%", 50, ("stoppedUP", 1, 0, 0), ("downloading", .1, 2, 0))
+
+    def test_labels_from_apps(self):
+        pd.TORRENTS.clear()
+        for expected, pct, row_ in (("45%", 45, {"status": "downloading"}), ("Queued", 0, {"status": "queued"}), ("30% Paused", 30, {"status": "paused"}),
+                                    ("Starting", 0, {"status": "queued", "errorMessage": "qBittorrent is downloading metadata"}),
+                                    ("45% Stalled", 45, {"status": "warning", "errorMessage": "The download is stalled with no connections"}),
+                                    ("Importing", 100, {"status": "completed"}), ("7%", 7, {})):
+            self.assertEqual(pd.label([row_], pct), expected)
+
     def test_missing_drive_is_not_a_delete(self):
         with tempfile.TemporaryDirectory() as d:
             pd.check_marker(d, ("movie-",), {})
